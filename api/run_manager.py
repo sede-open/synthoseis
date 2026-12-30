@@ -8,10 +8,11 @@ Always run with workers=1.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import signal
 import sqlite3
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -117,19 +118,13 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
         config_json_path: Absolute path to the written config JSON file.
         repo_root: Repository root — used as cwd so `python main.py` resolves.
     """
-    import json as _json
-    # Derive the expected output folder from the config so we can persist it
-    # to runs.db once the run completes (needed by GET /api/runs/{id}/manifest).
     try:
-        _cfg = _json.loads(pathlib.Path(config_json_path).read_text())
-        _project_folder = _cfg.get("project_folder", "")
-        _run_id_suffix = f"_{run_id}" if run_id else ""
-        # Parameters.py names the subfolder seismic__{datestamp}_{runid};
-        # we don't know the datestamp yet, so we store the project_folder root
-        # and let generate_manifest.py discover the exact subfolder.
-        _output_folder = _project_folder
-    except Exception:
-        _output_folder = None
+        config = json.loads(Path(config_json_path).read_text())
+        project_folder = config.get("project_folder") if isinstance(config, dict) else None
+        if not isinstance(project_folder, str) or not project_folder:
+            project_folder = None
+    except (OSError, ValueError):
+        project_folder = None
 
     process = await asyncio.create_subprocess_exec(
         "python",
@@ -146,7 +141,7 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
             # log.py falls back to /scratch when GC_LOG_DIR is unset, which is
             # read-only on macOS. Point it at the project folder instead so the
             # geocrawler.log file lands alongside the run output.
-            "GC_LOG_DIR": _output_folder or str(repo_root),
+            "GC_LOG_DIR": project_folder or str(repo_root),
         },
     )
     _processes[run_id] = process
@@ -159,14 +154,20 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
     # Resolve the actual seismic__ subfolder created by Parameters.py.
     # Parameters.py names it  seismic__{MMDD}_{HHMM}_{run_id}  but we don't
     # know the datestamp ahead of time, so we scan now that the run is done.
-    resolved_folder = _output_folder  # fallback to project root
-    if _project_folder and run_id:
-        import glob as _glob
-        pattern = str(pathlib.Path(_project_folder) / f"seismic__*_{run_id}")
-        matches = _glob.glob(pattern)
-        if matches:
-            # Pick the most recently modified match in case of duplicates
-            resolved_folder = max(matches, key=lambda p: pathlib.Path(p).stat().st_mtime)
+    resolved_folder = project_folder
+    if project_folder and run_id:
+        try:
+            pattern = re.compile(r"seismic__(?:\d{8}|\d{4}_\d{4})_" + re.escape(run_id))
+            matches = (
+                path for path in Path(project_folder).expanduser().iterdir()
+                if pattern.fullmatch(path.name) and path.is_dir()
+            )
+            latest = max(matches, key=lambda path: path.stat().st_mtime, default=None)
+            if latest is not None:
+                resolved_folder = str(latest)
+        except (OSError, RuntimeError):
+            # Output discovery is optional. Always persist the process exit status.
+            pass
 
     _update_status(run_id, final_status, output_folder=resolved_folder)
 
