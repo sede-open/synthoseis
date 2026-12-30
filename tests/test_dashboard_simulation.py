@@ -19,10 +19,10 @@ take several minutes.  All other tests continue to run in the normal suite:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import pathlib
 import socket
-import sys
 import threading
 import time
 import uuid
@@ -95,7 +95,7 @@ def test_simulation_runs_end_to_end(tmp_path: pathlib.Path) -> None:
 
     config = {
         **SMOKE_CONFIG,
-        "project": "dashboard_smoke_direct",
+        "project": "example",
         "project_folder": str(tmp_path / "project"),
         "work_folder": str(tmp_path / "work"),
     }
@@ -203,6 +203,7 @@ def live_server(tmp_path_factory: pytest.TempPathFactory):
 @pytest.mark.slow
 def test_dashboard_api_run_lifecycle(
     live_server: str,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     """
@@ -213,14 +214,23 @@ def test_dashboard_api_run_lifecycle(
     1. POST /api/runs  →  {run_id, status: RUNNING}
     2. Poll GET /api/runs/{run_id} every 10 s until COMPLETE or FAILED.
     3. Assert status is COMPLETE.
-    4. Call GET /api/runs/{run_id}/manifest and assert it returns a JSON object.
+    4. Call GET /api/runs/{run_id}/manifest and check the submitted run and seismic volumes.
     """
+    # Match the direct smoke test's seed without changing the public API.
+    spawn = asyncio.create_subprocess_exec
+
+    async def seeded_spawn(*args, **kwargs):
+        if args[:2] == ("python", "main.py"):
+            args = (*args, "--seed", "42")
+        return await spawn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", seeded_spawn)
     tmp = tmp_path_factory.mktemp("api_sim")
     base = live_server
 
     config = {
         **SMOKE_CONFIG,
-        "project": "dashboard_smoke_api",
+        "project": "example",
         "project_folder": str(tmp / "project"),
         "work_folder": str(tmp / "work"),
     }
@@ -263,6 +273,7 @@ def test_dashboard_api_run_lifecycle(
         f"{manifest_resp.text}"
     )
     manifest = manifest_resp.json()
-    assert isinstance(manifest, dict), (
-        f"Expected manifest to be a JSON object, got: {type(manifest)}"
-    )
+    assert isinstance(manifest, list) and len(manifest) == 1
+    assert manifest[0]["run_id"] == run_id
+    assert manifest[0]["folder"] == pathlib.Path(poll.json()["output_folder"]).name
+    assert any(volume["group"] == "Seismic" for volume in manifest[0]["volumes"])

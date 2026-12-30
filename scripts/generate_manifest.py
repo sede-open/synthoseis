@@ -236,7 +236,8 @@ def generate_manifest(
     Parameters
     ----------
     project_folder:
-        Path to the directory that contains ``seismic__*/`` run folders.
+        Path to a project containing ``seismic__*/`` folders, or one run
+        directory. Single runs are scanned directly without a project cache.
     overwrite:
         If ``False`` (default) and ``manifest.json`` already exists, skip
         generation and return the existing manifest.  If ``True``, always
@@ -248,6 +249,9 @@ def generate_manifest(
         The manifest as a Python list of run entry dicts.
     """
     project_path = Path(project_folder)
+    if _RUN_FOLDER_RE.fullmatch(project_path.name):
+        return [_scan_run_dir(project_path)]
+
     manifest_path = project_path / "manifest.json"
 
     if manifest_path.exists() and not overwrite:
