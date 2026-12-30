@@ -200,10 +200,14 @@ class SeismicVolume(Geomodel):
             )
         return normalised_cumsum
 
+    def _incident_indices(self):
+        """Locate requested stacks in the possibly sorted, QC-expanded angle axis."""
+        return [self.angles.index(angle) for angle in self.cfg.incident_angles]
+
     def apply_augmentations(self, data, name="cumsum"):
         seabed = self.faults.faulted_depth_maps[..., 0] / self.cfg.digi
         augmented_data, augmented_labels = self.augment_data_and_labels(data, seabed)
-        for i, ang in enumerate(self.cfg.incident_angles):
+        for i, ang in zip(self._incident_indices(), self.cfg.incident_angles):
             data = augmented_data[i, ...]
             fname = f"seismicCubes_{name}_{ang}_degrees_normalized_augmented"
             self.write_cube_to_disk(data, fname)
@@ -214,11 +218,14 @@ class SeismicVolume(Geomodel):
         rmo_indices = self.compute_randomRMO_1D(
             data.shape[-1], self.cfg.incident_angles, velocity_fraction=0.015
         )
-        rmo_applied_data = np.zeros_like(np.moveaxis(data, 0, -1))
+        # RMO columns follow the requested angles, not the QC-expanded axis.
+        indices = self._incident_indices()
+        gathers = np.moveaxis(data, 0, -1)
+        rmo_applied_data = np.zeros_like(gathers)
         for iline in range(self.cfg.cube_shape[0]):
             for xline in range(self.cfg.cube_shape[1]):
-                rmo_applied_data[iline, xline, ...] = self.apply_rmo_augmentation(
-                    np.moveaxis(data, 0, -1)[iline, xline, ...],
+                rmo_applied_data[iline, xline][:, indices] = self.apply_rmo_augmentation(
+                    gathers[iline, xline][:, indices],
                     rmo_indices,
                     remove_mean_rmo=True,
                 )
@@ -280,21 +287,14 @@ class SeismicVolume(Geomodel):
         scaled_data = self._scale_seismic(dat)
 
         # Apply scaling factors to N, M, F cubes from csv file before determining clip limits
-        factor_near = self.cfg.rpm_scaling_factors["nearfactor"]
-        factor_mid = self.cfg.rpm_scaling_factors["midfactor"]
-        factor_far = self.cfg.rpm_scaling_factors["farfactor"]
-        cube_incr = 0
-        if self.cfg.model_qc_volumes and dat.shape[0] > 3:
-            # 0 degrees has been added at start, and 45 at end
-            cube_incr = 1
-        scaled_data[0 + cube_incr, ...] *= factor_near
-        scaled_data[1 + cube_incr, ...] *= factor_mid
-        scaled_data[2 + cube_incr, ...] *= factor_far
+        indices = self._incident_indices()
+        for i, key in zip(indices, ("nearfactor", "midfactor", "farfactor")):
+            scaled_data[i, ...] *= self.cfg.rpm_scaling_factors[key]
 
         seismic_dir = os.path.join(self.cfg.work_subfolder, "seismic")
         os.makedirs(seismic_dir, exist_ok=True)
         dims = ("inline", "crossline", "time")
-        for i, ang in enumerate(self.cfg.incident_angles):
+        for i, ang in zip(indices, self.cfg.incident_angles):
             data = scaled_data[i, ...]
             fname = f"{name}_{ang}_degrees"
             write_volume_to_zarr(
@@ -305,7 +305,7 @@ class SeismicVolume(Geomodel):
                 attrs={"angle_deg": ang, "sample_rate_ms": self.cfg.digi},
             )
         normed_data = normalize_seismic(scaled_data)
-        for i, ang in enumerate(self.cfg.incident_angles):
+        for i, ang in zip(indices, self.cfg.incident_angles):
             data = normed_data[i, ...]
             fname = f"{name}_{ang}_degrees_normalized"
             write_volume_to_zarr(
